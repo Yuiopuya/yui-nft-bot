@@ -14,3 +14,7 @@ keys.txt
 
 # Local runtime data (budget tracking) — never commit
 data/
+
+# Muse-hosted runner — contains Kay's Telegram admin ID, local only
+run-bot.py
+yui-nft-bot.service

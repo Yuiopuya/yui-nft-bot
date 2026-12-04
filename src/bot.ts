@@ -18,6 +18,7 @@ import { localPublicSnipe } from "./local-mint";
 import "dotenv/config";
 import { formatEther, JsonRpcProvider } from "ethers";
 import { Telegraf, Markup } from "telegraf";
+import { HttpsProxyAgent } from "https-proxy-agent";
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const adminId = process.env.TELEGRAM_ADMIN_ID;
@@ -26,7 +27,13 @@ if (!token || !adminId) {
   throw new Error("Missing Telegram configuration: set TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_ID in .env");
 }
 
-const bot = new Telegraf(token);
+// Muse's machine reaches the internet through an egress proxy, and
+// node-fetch (used by Telegraf) does not read proxy env vars on its own.
+// Pass an explicit proxy agent when HTTPS_PROXY is set, otherwise use
+// the default direct agent.
+const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || "";
+const proxyAgent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+const bot = new Telegraf(token, proxyAgent ? { telegram: { agent: proxyAgent as unknown as import("http").Agent } } : {});
 
 // Admin-only: silently ignore everyone else.
 bot.use(async (ctx, next) => {
