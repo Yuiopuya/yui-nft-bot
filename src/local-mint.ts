@@ -27,7 +27,13 @@ export interface LocalSnipeOpts {
   plan: LocalMintPlan;
 }
 
-export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
+export interface LocalSnipeResult {
+  txHashes: string[];
+  accepted: number;
+  rejected: number;
+}
+
+export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<LocalSnipeResult> {
   const {
     nftContract, quantity, walletKeys, rpcUrls,
     maxFeePerGas, maxPriorityFee, gasLimit, targetStart, plan,
@@ -129,7 +135,7 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
 
   if (accepted.length === 0) {
     console.log(chalk.bold.red("\n===== NOTHING WAS BROADCAST — no receipts to wait for =====\n"));
-    return;
+    return { txHashes: [], accepted: 0, rejected: rejected.length };
   }
 
   // ── Receipts (only for txs an endpoint actually accepted) ──
@@ -150,4 +156,9 @@ export async function localPublicSnipe(opts: LocalSnipeOpts): Promise<void> {
   );
 
   console.log(chalk.bold.white("\n===== LOCAL PUBLIC MINT COMPLETE ====="));
+  return {
+    txHashes: accepted.map((a) => a.txHash),
+    accepted: accepted.length,
+    rejected: rejected.length,
+  };
 }

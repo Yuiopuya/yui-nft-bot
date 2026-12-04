@@ -11,3 +11,6 @@ dist/
 wallets/
 keys.txt
 *.key
+
+# Local runtime data (budget tracking) — never commit
+data/

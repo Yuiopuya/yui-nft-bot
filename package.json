@@ -9,6 +9,8 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
+    "bot": "ts-node src/bot.ts",
+    "bot:start": "node dist/bot.js",
     "dev": "ts-node src/index.ts"
   },
   "keywords": [
