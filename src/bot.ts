@@ -15,8 +15,17 @@ import { resolveSlug } from "./slug-resolver";
 import { planRpcs, resolveRpcsForChain } from "./rpc-resolver";
 import { buildLocalMintPlan, LocalMintPlan } from "./seadrop-public";
 import { localPublicSnipe } from "./local-mint";
+import { buildDropMint, getDrop } from "./discovery/opensea";
+import {
+  addScheduledMint,
+  cancelScheduledMint,
+  listPendingScheduled,
+  listScheduled,
+  updateScheduledMint,
+  type ScheduledMint,
+} from "./scheduled-mints";
 import "dotenv/config";
-import { formatEther, JsonRpcProvider } from "ethers";
+import { formatEther, JsonRpcProvider, Wallet } from "ethers";
 import { Telegraf, Markup } from "telegraf";
 import { HttpsProxyAgent } from "https-proxy-agent";
 
@@ -63,6 +72,26 @@ interface PendingMint {
 
 const pendingMints = new Map<string, PendingMint>();
 
+// ── Pending scheduled mints awaiting confirmation ──────────────────────
+// Same 5-minute, in-memory confirmation as /mint. Confirming a schedule
+// is the pre-approval for that ONE mint: contract, stage, quantity and
+// max price are fixed here, and the bot fires it on its own at the stage
+// start. It never schedules a discovered drop, and it never retries.
+interface PendingSchedule {
+  slug?: string;
+  contractAddress: string;
+  chainKey: string;
+  label: string;
+  quantity: number;
+  maxPriceWei: bigint;
+  stageType?: string;
+  stageLabel?: string;
+  fireAt: Date;
+  expiresAt: number;
+}
+
+const pendingSchedules = new Map<string, PendingSchedule>();
+
 function pendingId(): string {
   return Math.random().toString(36).slice(2, 10);
 }
@@ -86,6 +115,8 @@ bot.command("help", (ctx) => {
     "/wallets - Show the minting wallet + balances\n" +
     "/budget - Show spending limits + spent today\n" +
     "/mint <link> [qty] - Prepare a public SeaDrop mint (asks before firing)\n" +
+    "/schedule <link> [qty] - Schedule a mint to fire on its own at the stage start (asks before scheduling)\n" +
+    "/scheduled - List scheduled auto-mints, cancel one\n" +
     "/chains - List supported networks\n" +
     "/help - Show commands"
   );
@@ -94,11 +125,13 @@ bot.command("help", (ctx) => {
 bot.command("status", (ctx) => {
   const wallet = getBotWallet();
   const discovery = process.env.OPENSEA_API_KEY ? "CONFIGURED" : "NOT CONFIGURED (no OPENSEA_API_KEY)";
+  const scheduled = listPendingScheduled().length;
   return ctx.reply(
     "🟢 Bot online\n" +
     `Wallet: ${wallet ? `CONFIGURED (${wallet.address})` : "NOT CONFIGURED"}\n` +
     `Minting: ${wallet ? "ENABLED (confirm before every fire)" : "DISABLED (no wallet)"}\n` +
     `Discovery: ${discovery}\n` +
+    `Scheduled auto-mints: ${scheduled} pending\n` +
     `Network: Base (default, per-link chain wins)\n` +
     `Spent today: ${formatEther(getSpentTodayWei())} ETH | Remaining: ${formatEther(getRemainingTodayWei())} ETH`
   );
@@ -178,6 +211,314 @@ bot.command("discover", async (ctx) => {
     ).join("\n\n")
   );
 });
+
+// ── /schedule ─────────────────────────────────────────────────────────
+// Usage: /schedule <opensea link | slug | 0x contract> [quantity]
+// Schedules ONE mint Kay sent, to fire on its own at the stage start.
+// Works for any OpenSea stage — GTD / FCFS signed presale and public —
+// because at fire time the bot asks OpenSea for the signed calldata for
+// the live stage. A contract address with no slug falls back to the
+// on-chain public SeaDrop drop, fired at its start time.
+
+bot.command("schedule", async (ctx) => {
+  const text = (ctx.message as unknown as { text?: string })?.text ?? "";
+  const args = text.split(/\s+/).slice(1);
+
+  if (args.length === 0) {
+    return ctx.reply(
+      "Usage: /schedule <opensea link | slug | 0x contract> [quantity]\n" +
+      "Example: /schedule hold-me-by-movsum 1\n\n" +
+      "This schedules ONE mint you send, to fire on its own when its stage starts. " +
+      "It never schedules a discovered drop."
+    );
+  }
+
+  const wallet = getBotWallet();
+  if (!wallet) {
+    return ctx.reply(
+      "🔒 No wallet signer configured — scheduled minting is disabled.\n\n" +
+      "Set WALLET_PRIVATE_KEY in .env on the machine running the bot, then restart it."
+    );
+  }
+
+  const quantity = args[1] ? Math.floor(Number(args[1])) : 1;
+  if (!Number.isFinite(quantity) || quantity < 1 || quantity > 10) {
+    return ctx.reply("Quantity must be 1–10 for Telegram scheduled mints. Use the CLI wizard for larger quantities.");
+  }
+
+  let chainKey = (process.env.CHAIN || "base").toLowerCase();
+  let contractAddress: string;
+  let label: string;
+  let slug: string | undefined;
+  try {
+    const parsed = parseNftLink(args[0]);
+    if (parsed.chainHint && resolveChain(parsed.chainHint)) {
+      chainKey = parsed.chainHint;
+    }
+    if (parsed.kind === "address") {
+      contractAddress = parsed.value;
+      label = parsed.value;
+    } else {
+      slug = parsed.value;
+      const apiKey = (process.env.OPENSEA_API_KEY || "").trim();
+      const info = await resolveSlug(slug, apiKey || undefined, chainKey);
+      contractAddress = info.contractAddress;
+      label = info.name || slug;
+      if (info.chain && resolveChain(info.chain)) chainKey = info.chain;
+    }
+  } catch (err: unknown) {
+    return ctx.reply(`❌ Could not resolve that target: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Find the stage to fire at: the live stage, or the next one starting.
+  let stageType: string | undefined;
+  let stageLabel: string | undefined;
+  let fireAt: Date;
+  let maxPriceWei: bigint;
+  try {
+    if (!slug) throw new Error("no slug");
+    const drop = await getDrop(slug);
+    const now = Date.now();
+    const stages = [...(drop.stages ?? [])].sort(
+      (a, b) => new Date(a.start_time ?? 0).getTime() - new Date(b.start_time ?? 0).getTime()
+    );
+    const live = stages.find(
+      (s) =>
+        s.start_time && s.end_time &&
+        new Date(s.start_time).getTime() <= now &&
+        now < new Date(s.end_time).getTime()
+    );
+    const next = stages.find((s) => s.start_time && new Date(s.start_time).getTime() > now);
+    const stage = live ?? next;
+    if (!stage || !stage.start_time) {
+      return ctx.reply(`❌ No live or upcoming stage found for ${label}. Check the drop page.`);
+    }
+    stageType = stage.stage_type;
+    stageLabel = stage.label;
+    fireAt = live ? new Date() : new Date(stage.start_time);
+    maxPriceWei = BigInt(stage.price ?? "0");
+    if (stage.max_per_wallet && quantity > Number(stage.max_per_wallet)) {
+      return ctx.reply(`❌ This stage allows only ${stage.max_per_wallet} per wallet — ${quantity} would revert.`);
+    }
+  } catch (err: unknown) {
+    if (!slug) {
+      // Address-only target: use the on-chain public drop's start time.
+      const { urls: candidateRpcs } = resolveRpcsForChain(chainKey, []);
+      const plan = await planRpcs(candidateRpcs, resolveChain(chainKey)?.chainId ?? 8453);
+      if (plan.urls.length === 0 || !plan.verified) {
+        return ctx.reply(`❌ No usable RPC endpoint verified for ${chainKey}.`);
+      }
+      const mintPlan = await buildLocalMintPlan(plan.urls[0], contractAddress, quantity);
+      if (!mintPlan) {
+        return ctx.reply(`❌ No SeaDrop public drop readable for ${contractAddress} on ${chainKey}.`);
+      }
+      fireAt = new Date(mintPlan.drop.startTime * 1000);
+      maxPriceWei = mintPlan.value / BigInt(quantity);
+      stageType = "public_sale";
+      stageLabel = "Public sale";
+    } else {
+      return ctx.reply(`❌ Could not read that drop's stages: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (fireAt.getTime() < Date.now() - 60_000) {
+    return ctx.reply("❌ That stage has already ended. Nothing to schedule.");
+  }
+
+  const id = pendingId();
+  pendingSchedules.set(id, {
+    slug,
+    contractAddress,
+    chainKey,
+    label,
+    quantity,
+    maxPriceWei,
+    stageType,
+    stageLabel,
+    fireAt,
+    expiresAt: Date.now() + 5 * 60_000,
+  });
+
+  return ctx.reply(
+    `Schedule this auto-mint?\n\n` +
+    `🎨 ${label}\n` +
+    `Contract: ${contractAddress}\n` +
+    `Chain: ${chainKey}\n` +
+    `Wallet: ${wallet.address}\n` +
+    `Stage: ${stageLabel ?? stageType ?? "unknown"} (${stageType ?? "?"})\n` +
+    `Quantity: ${quantity}\n` +
+    `Max price: ${formatEther(maxPriceWei)} ETH per NFT\n` +
+    `Fires at: ${fireAt.toISOString()}\n\n` +
+    `Confirming schedules this ONE mint. It will fire on its own at that time, ` +
+    `with no further tap from you. It will not fire if the price is higher than ` +
+    `this, if the wallet is not eligible, or if the stage is sold out. ` +
+    `This expires in 5 minutes.`,
+    Markup.inlineKeyboard([
+      Markup.button.callback("✅ Schedule it", `schedule:confirm:${id}`),
+      Markup.button.callback("❌ Cancel", `schedule:cancel:${id}`),
+    ])
+  );
+});
+
+bot.action(/schedule:(confirm|cancel):(.+)/, async (ctx) => {
+  const action = ctx.match[1];
+  const id = ctx.match[2];
+  const pending = pendingSchedules.get(id);
+
+  await ctx.answerCbQuery().catch(() => undefined);
+
+  if (!pending) {
+    return ctx.editMessageText("❌ That schedule request expired or was already handled. Send /schedule again.").catch(() => undefined);
+  }
+  if (Date.now() > pending.expiresAt) {
+    pendingSchedules.delete(id);
+    return ctx.editMessageText("❌ That schedule request expired (5 min). Send /schedule again.").catch(() => undefined);
+  }
+  if (action === "cancel") {
+    pendingSchedules.delete(id);
+    return ctx.editMessageText("Cancelled — nothing was scheduled.").catch(() => undefined);
+  }
+
+  pendingSchedules.delete(id);
+  const saved = addScheduledMint({
+    slug: pending.slug,
+    contractAddress: pending.contractAddress,
+    chain: pending.chainKey,
+    label: pending.label,
+    quantity: pending.quantity,
+    maxPriceWei: pending.maxPriceWei.toString(),
+    stageType: pending.stageType,
+    stageLabel: pending.stageLabel,
+    fireAt: pending.fireAt.toISOString(),
+  });
+  return ctx.editMessageText(
+    `✅ Scheduled — ${pending.label} x${pending.quantity}\n` +
+    `Stage: ${pending.stageLabel ?? pending.stageType ?? "?"}\n` +
+    `Fires at: ${pending.fireAt.toISOString()}\n` +
+    `Max price: ${formatEther(pending.maxPriceWei)} ETH per NFT\n` +
+    `Schedule id: ${saved.id}\n\n` +
+    `See /scheduled to list or cancel it.`
+  ).catch(() => undefined);
+});
+
+bot.command("scheduled", async (ctx) => {
+  const items = listScheduled().filter((m) => m.status === "pending" || m.status === "failed");
+  if (items.length === 0) {
+    return ctx.reply("No scheduled auto-mints. Send /schedule <link> [qty] to add one.");
+  }
+  const lines = items.map(
+    (m) =>
+      `• ${m.label} x${m.quantity} — ${m.stageLabel ?? m.stageType ?? "?"} — fires ${m.fireAt} — ${m.status}${m.lastError ? ` (${m.lastError})` : ""} — id ${m.id}`
+  );
+  const pending = items.filter((m) => m.status === "pending");
+  return ctx.reply(
+    "📅 Scheduled auto-mints:\n\n" + lines.join("\n"),
+    pending.length > 0
+      ? Markup.inlineKeyboard(
+          pending.slice(0, 5).map((m) => [Markup.button.callback(`❌ Cancel ${m.label} (${m.id})`, `scheduled:cancel:${m.id}`)])
+        )
+      : undefined
+  );
+});
+
+bot.action(/scheduled:cancel:(.+)/, async (ctx) => {
+  const id = ctx.match[1];
+  await ctx.answerCbQuery().catch(() => undefined);
+  if (cancelScheduledMint(id)) {
+    return ctx.editMessageText(`Cancelled scheduled mint ${id}.`).catch(() => undefined);
+  }
+  return ctx.editMessageText(`❌ No scheduled mint with id ${id}.`).catch(() => undefined);
+});
+
+// ── Scheduled-mint firing loop ──────────────────────────────────────────
+// Runs every 20 seconds. Fires due scheduled mints one at a time, exactly
+// once: on success the record is marked fired, on failure it is marked
+// failed and never retried, so a bad stage cannot double-mint.
+async function fireScheduledMint(mint: ScheduledMint): Promise<void> {
+  const wallet = getBotWallet();
+  const walletKey = (process.env.WALLET_PRIVATE_KEY || "").trim();
+  if (!wallet || !walletKey) {
+    updateScheduledMint(mint.id, { status: "failed", lastError: "no wallet configured at fire time" });
+    await bot.telegram.sendMessage(adminId as string, `❌ Scheduled mint ${mint.label} failed: no wallet configured.`).catch(() => undefined);
+    return;
+  }
+
+  try {
+    const chainProfile = resolveChain(mint.chain);
+    if (!chainProfile) throw new Error(`unknown chain ${mint.chain}`);
+    const { urls: candidateRpcs } = resolveRpcsForChain(mint.chain, []);
+    const plan = await planRpcs(candidateRpcs, chainProfile.chainId);
+    if (plan.urls.length === 0 || !plan.verified) throw new Error(`no usable RPC for ${chainProfile.name}`);
+    const rpcUrl = plan.urls[0];
+    const provider = new JsonRpcProvider(rpcUrl);
+    const signer = new Wallet(walletKey.startsWith("0x") ? walletKey : `0x${walletKey}`, provider);
+
+    let to: string;
+    let data: string;
+    let value: bigint;
+    if (mint.slug) {
+      const built = await buildDropMint(mint.slug, wallet.address, mint.quantity);
+      to = built.to;
+      data = built.data;
+      value = BigInt(built.value);
+    } else {
+      const mintPlan = await buildLocalMintPlan(rpcUrl, mint.contractAddress, mint.quantity);
+      if (!mintPlan) throw new Error("no SeaDrop public drop readable at fire time");
+      to = mintPlan.to;
+      data = mintPlan.data;
+      value = mintPlan.value;
+    }
+
+    if (value > BigInt(mint.maxPriceWei) * BigInt(mint.quantity)) {
+      throw new Error(`price ${formatEther(value)} ETH is above the approved max ${formatEther(BigInt(mint.maxPriceWei))} ETH per NFT`);
+    }
+
+    const fee = await provider.getFeeData();
+    const maxFeePerGas = fee.maxFeePerGas ?? fee.gasPrice ?? 0n;
+    const maxPriorityFee = fee.maxPriorityFeePerGas ?? 0n;
+    const gasLimit = 250_000;
+    const estimatedGasWei = BigInt(gasLimit) * maxFeePerGas;
+    if (!canAfford(value, estimatedGasWei)) {
+      throw new Error(`does not fit today's budget: ${formatEther(value)} ETH mint + ~${formatEther(estimatedGasWei)} ETH gas`);
+    }
+    const balance = await provider.getBalance(wallet.address).catch(() => null);
+    if (balance !== null && balance < value + estimatedGasWei) {
+      throw new Error(`wallet underfunded: balance ${formatEther(balance)} ETH, needs ${formatEther(value + estimatedGasWei)} ETH`);
+    }
+
+    const tx = await signer.sendTransaction({
+      to,
+      data,
+      value,
+      gasLimit,
+      maxFeePerGas: maxFeePerGas > 0n ? maxFeePerGas : undefined,
+      maxPriorityFeePerGas: maxPriorityFee > 0n ? maxPriorityFee : undefined,
+      type: 2,
+      chainId: chainProfile.chainId,
+    });
+    recordSpend(value + estimatedGasWei);
+    updateScheduledMint(mint.id, { status: "fired", txHash: tx.hash });
+    await bot.telegram.sendMessage(
+      adminId as string,
+      `✅ Scheduled mint fired — ${mint.label} x${mint.quantity}\n` +
+      `Tx: ${tx.hash}\n${explorerTx(chainProfile.chainId, tx.hash)}\n\n` +
+      budgetStatusText()
+    ).catch(() => undefined);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    updateScheduledMint(mint.id, { status: "failed", lastError: message });
+    await bot.telegram.sendMessage(adminId as string, `❌ Scheduled mint ${mint.label} failed and will not retry: ${message}`).catch(() => undefined);
+  }
+}
+
+setInterval(() => {
+  const due = listPendingScheduled().filter((m) => new Date(m.fireAt).getTime() <= Date.now());
+  void (async () => {
+    for (const mint of due) {
+      await fireScheduledMint(mint);
+    }
+  })();
+}, 20_000);
 
 // ── /mint ───────────────────────────────────────────────────────────────
 // Usage: /mint <opensea link | slug | 0x contract> [quantity]

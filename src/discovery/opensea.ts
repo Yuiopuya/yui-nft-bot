@@ -68,6 +68,93 @@ async function getApiKey(): Promise<string> {
   return data.api_key;
 }
 
+export interface DropStage {
+  uuid?: string;
+  stage_type?: string;
+  label?: string;
+  price?: string;
+  start_time?: string;
+  end_time?: string;
+  max_per_wallet?: string;
+  allowlist_wallet_count?: number | null;
+  max_token_supply_for_stage?: string | null;
+}
+
+export interface DropDetails {
+  collection_slug: string;
+  collection_name: string;
+  chain: string;
+  contract_address: string;
+  is_minting?: boolean;
+  active_stage?: DropStage | null;
+  next_stage?: DropStage | null;
+  stages: DropStage[];
+  total_supply?: string;
+  max_supply?: string;
+}
+
+export async function getDrop(slug: string): Promise<DropDetails> {
+  const key = await getApiKey();
+  const response = await fetch(
+    `https://api.opensea.io/api/v2/drops/${encodeURIComponent(slug)}`,
+    {
+      headers: { "X-API-KEY": key },
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+  if (response.status === 404) {
+    throw new Error(`No OpenSea drop called "${slug}".`);
+  }
+  if (!response.ok) {
+    throw new Error(`OpenSea drop lookup failed: ${response.status}`);
+  }
+  return (await response.json()) as DropDetails;
+}
+
+export interface BuiltMintTx {
+  to: string;
+  data: string;
+  value: string;
+  chain: string;
+  stage_type?: string;
+  stage_uuid?: string;
+  stage_start_time?: string;
+  stage_end_time?: string;
+}
+
+// Build the ready-to-sign transaction for the stage live right now.
+// No wallet auth needed, only the API key. The minter in the body is the
+// wallet that will receive the tokens. Returns a 422-style error when the
+// minter is not on the active presale allowlist, the supply is exhausted,
+// or the wallet cannot pay price + gas. The signature / calldata is built
+// for the live stage only, so call this at fire time, never hours early.
+export async function buildDropMint(
+  slug: string,
+  minter: string,
+  quantity: number,
+  skipBalanceCheck = false
+): Promise<BuiltMintTx> {
+  const key = await getApiKey();
+  const response = await fetch(
+    `https://api.opensea.io/api/v2/drops/${encodeURIComponent(slug)}/mint`,
+    {
+      method: "POST",
+      headers: { "X-API-KEY": key, "Content-Type": "application/json" },
+      body: JSON.stringify({ minter, quantity, skip_balance_check: skipBalanceCheck }),
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+  const data = (await response.json()) as Record<string, unknown>;
+  if (!response.ok) {
+    const errors = Array.isArray(data.errors) ? data.errors.join(" ") : "";
+    const code = typeof data.code === "string" ? data.code : "";
+    throw new Error(
+      `OpenSea build-mint failed (${response.status}${code ? ` ${code}` : ""}): ${errors || "no details"}`
+    );
+  }
+  return data as unknown as BuiltMintTx;
+}
+
 export async function fetchOpenSeaDrops(): Promise<NFTDrop[]> {
   const key = await getApiKey();
 
