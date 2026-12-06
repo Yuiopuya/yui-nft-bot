@@ -20,9 +20,19 @@ type OpenSeaDrop = {
   contract_address?: string;
   opensea_url?: string;
   is_minting?: boolean;
+  total_supply?: string | null;
+  max_supply?: string | null;
   active_stage?: MintStage | null;
   next_stage?: MintStage | null;
 };
+
+// A stage counts as fresh only if it started in the last 7 days or
+// starts in the future. OpenSea's recently_minted list is mostly drops
+// that already minted weeks ago — without this, /discover keeps showing
+// old, sold-out collections like a Sep 15 presale or a Nov 24 drop that
+// is already 80/80 minted.
+const FRESH_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_RESULTS = 10;
 
 const KEY_CACHE = path.join(process.cwd(), "data", "opensea-key.json");
 // OpenSea's instant keys are documented to expire in 7-30 days.
@@ -189,8 +199,9 @@ export async function fetchOpenSeaDrops(): Promise<NFTDrop[]> {
     "bnb"
   ]);
 
+  const now = Date.now();
   const seen = new Set<string>();
-  return all.flatMap(drop => {
+  const fresh = all.flatMap(drop => {
     if (!drop.chain || !allowedChains.has(drop.chain)) {
       return [];
     }
@@ -198,6 +209,38 @@ export async function fetchOpenSeaDrops(): Promise<NFTDrop[]> {
     const stage = drop.active_stage ?? drop.next_stage;
 
     if (!stage || stage.price !== "0") {
+      return [];
+    }
+
+    // Ended stages are dead, however cheap they were.
+    if (stage.end_time && new Date(stage.end_time).getTime() <= now) {
+      return [];
+    }
+
+    // Too old to be fresh: a stage that started more than 7 days ago and
+    // is still listed is a minted-out / long-running collection, not a
+    // new free mint. Stages starting in the future always count as fresh.
+    if (stage.start_time) {
+      const startMs = new Date(stage.start_time).getTime();
+      if (startMs <= now && now - startMs > FRESH_WINDOW_MS) {
+        return [];
+      }
+    }
+
+    // A live stage OpenSea itself flags as not minting is sold out,
+    // paused, or allowlist-only — not something Kay can mint. Upcoming
+    // stages (not started yet) are exempt from this check.
+    const isLive = stage.start_time ? new Date(stage.start_time).getTime() <= now : false;
+    if (isLive && drop.is_minting === false) {
+      return [];
+    }
+
+    // Sold out on supply, when the list endpoint reports it.
+    if (
+      drop.total_supply !== null && drop.total_supply !== undefined &&
+      drop.max_supply !== null && drop.max_supply !== undefined &&
+      Number(drop.total_supply) >= Number(drop.max_supply)
+    ) {
       return [];
     }
 
@@ -216,4 +259,8 @@ export async function fetchOpenSeaDrops(): Promise<NFTDrop[]> {
       verified: false
     }];
   });
+
+  // Newest first, so a fresh drop is never buried under an older one.
+  fresh.sort((a, b) => new Date(b.mintDate ?? 0).getTime() - new Date(a.mintDate ?? 0).getTime());
+  return fresh.slice(0, MAX_RESULTS);
 }

@@ -194,8 +194,8 @@ bot.command("discover", async (ctx) => {
 
   if (drops.length === 0) {
     return ctx.reply(
-      "🔎 No free mints found in the current discovery data.\n" +
-      "Live discovery sources are not connected yet."
+      "🔎 No fresh free mints right now.\n" +
+      "Discovery is live — it only lists drops whose free stage started in the last 7 days or starts soon, and skips old or sold-out ones. Try again later, or send me a mint link directly with /mint or /schedule."
     );
   }
 
